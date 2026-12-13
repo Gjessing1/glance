@@ -8,29 +8,32 @@ const here = dirname(fileURLToPath(import.meta.url));
 const res = join(here, '../android/app/src/main/res');
 const webPublic = join(here, '../../web/public');
 
-const blue = '#183d78';
-const pink = '#d63382';
-const markWidth = 320;
+const slate = '#425c69';
+const pink = '#d94c91';
+const ink = '#edf4f6';
+const grey = '#b7c8ce';
+const markWidth = 346;
+
+function board(fill) {
+  return `<rect x="83" y="91" width="346" height="330" rx="32" fill="${fill}"/>`;
+}
 
 function mark() {
   return `
-    <rect x="96" y="96" width="320" height="320" rx="56" fill="#ffffff"/>
-    <rect x="128" y="154" width="103" height="81" rx="16" fill="${pink}"/>
-    <rect x="147" y="181" width="65" height="19" rx="7" fill="#ffffff"/>
-    <circle cx="159" cy="210" r="6" fill="#ffffff"/><circle cx="200" cy="210" r="6" fill="#ffffff"/>
-    <rect x="251" y="154" width="133" height="81" rx="16" fill="${blue}"/>
-    <path d="M267 202h101M287 181h62M286 210l-9 11m72-11 9 11" stroke="#ffffff" stroke-width="10" stroke-linecap="round"/>
-    <rect x="128" y="276" width="256" height="17" rx="8" fill="${blue}"/>
-    <rect x="128" y="317" width="176" height="17" rx="8" fill="${blue}"/>
-    <circle cx="345" cy="325" r="19" fill="${pink}"/>`;
-}
-
-function silhouette() {
-  return `<rect x="96" y="96" width="320" height="320" rx="56" fill="#000000"/>`;
+  ${board(ink)}
+  <rect x="119" y="132" width="112" height="78" rx="16" fill="${pink}"/>
+  <rect x="137" y="164" width="76" height="12" rx="6" fill="${ink}"/>
+  <rect x="251" y="132" width="142" height="78" rx="16" fill="${slate}"/>
+  <rect x="268" y="151" width="103" height="12" rx="6" fill="${ink}"/>
+  <rect x="268" y="177" width="81" height="12" rx="6" fill="${ink}"/>
+  <rect x="119" y="239" width="274" height="24" rx="12" fill="${grey}"/>
+  <rect x="119" y="289" width="208" height="24" rx="12" fill="${grey}"/>
+  <rect x="119" y="339" width="242" height="24" rx="12" fill="${grey}"/>
+  <circle cx="371.5" cy="350.5" r="13" fill="${pink}"/>`;
 }
 
 function tile(radius) {
-  return `<rect width="512" height="512" rx="${radius}" fill="${blue}"/>`;
+  return `<rect width="512" height="512" rx="${radius}" fill="${slate}"/>`;
 }
 
 function svg512(body) {
@@ -38,9 +41,9 @@ function svg512(body) {
 }
 
 // The adaptive-icon canvas is 108 units and launchers only promise the central 66-unit circle, so
-// the mark is scaled to 56 units wide there (a square's corners reach further than a circle's).
+// the board is sized so its rounded corners stay inside that circle.
 function adaptive(body) {
-  const scale = 56 / markWidth;
+  const scale = 50 / markWidth;
   const offset = 54 - 256 * scale;
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108"><g transform="translate(${offset.toFixed(3)} ${offset.toFixed(3)}) scale(${scale.toFixed(5)})">${body}</g></svg>`;
 }
@@ -52,10 +55,10 @@ async function png(file, size, source) {
 
 const favicon = svg512(`\n  ${tile(112)}${mark()}`);
 const foreground = adaptive(mark());
-const monochrome = adaptive(silhouette());
+const monochrome = adaptive(board('#000000'));
 // Pre-API-26 launchers show the legacy bitmaps as they are, so those carry their own tile.
 const legacySquare = svg512(`${tile(112)}${mark()}`);
-const legacyRound = svg512(`<circle cx="256" cy="256" r="256" fill="${blue}"/>${mark()}`);
+const legacyRound = svg512(`<circle cx="256" cy="256" r="256" fill="${slate}"/>${mark()}`);
 
 const densities = { mdpi: 1, hdpi: 1.5, xhdpi: 2, xxhdpi: 3, xxxhdpi: 4 };
 for (const [density, scale] of Object.entries(densities)) {
