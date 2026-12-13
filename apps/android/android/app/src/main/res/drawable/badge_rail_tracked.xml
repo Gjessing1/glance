@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A departure a commute widget is tracking: its badge ringed in green, as the tracked commute card is. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item><shape><solid android:color="@color/glance_ok"/><corners android:radius="9dp"/></shape></item>
+    <item android:left="2dp" android:top="2dp" android:right="2dp" android:bottom="2dp"><shape><solid android:color="@color/glance_card"/><corners android:radius="7dp"/></shape></item>
+    <item android:left="3dp" android:top="3dp" android:right="3dp" android:bottom="3dp"><shape><solid android:color="#0B3C7A"/><corners android:radius="6dp"/></shape></item>
+</layer-list>

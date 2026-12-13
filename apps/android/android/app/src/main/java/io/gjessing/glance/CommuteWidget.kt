@@ -46,10 +46,12 @@ class CommuteWidget : AppWidgetProvider() {
                 val journey = CommuteRepository.findJourney(context, id, direction, intent.getStringExtra("key") ?: return) ?: return
                 CommuteRepository.track(context, id, direction, journey)
                 render(context, id)
+                Widgets.renderDepartures(context)
             }
             ACTION_UNTRACK -> {
                 CommuteRepository.track(context, id, CommuteRepository.OUTBOUND, null)
                 render(context, id)
+                Widgets.renderDepartures(context)
             }
         }
     }

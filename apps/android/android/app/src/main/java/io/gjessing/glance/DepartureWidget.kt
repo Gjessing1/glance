@@ -110,6 +110,7 @@ class DepartureWidget : AppWidgetProvider() {
                 val ageMinutes = try { (System.currentTimeMillis() - Instant.parse(checked).toEpochMilli()) / 60000 } catch (_: Exception) { 999L }
                 val stale = ageMinutes > STALE_MINUTES || board.optBoolean("stale")
                 val nowMs = System.currentTimeMillis()
+                val tracked = CommuteRepository.trackedRides(context)
                 // Show every chosen departure: switch all cards to narrow columns if any card overflows at full size.
                 val compact = (0 until rows.length()).any { i ->
                     val group = rows.getJSONObject(i)
@@ -126,6 +127,9 @@ class DepartureWidget : AppWidgetProvider() {
                     card.setTextViewText(R.id.group_title, group.optString("name").replace(" → ", "–"))
                     card.removeAllViews(R.id.departures)
                     if (i == 0) {
+                        // The ticket sits beside refresh on the first card, as it does on Smart Glance's commute.
+                        card.setViewVisibility(R.id.group_ticket, View.VISIBLE)
+                        card.setOnClickPendingIntent(R.id.group_ticket, WidgetBlocks.activity(context, id * 1000 + 999, Sections.enturIntent(context)))
                         card.setOnClickPendingIntent(R.id.group_refresh, refreshPending)
                         WidgetBlocks.refreshState(context, card, R.id.group_refresh, R.id.group_refresh_count, id)
                         if (stale) {
@@ -147,7 +151,8 @@ class DepartureWidget : AppWidgetProvider() {
                                 else -> ""
                             }
                             val item = departureItem(context, compact, departure.optString("line"), departure.optString("mode"),
-                                departure.optString("scheduled"), departure.optString("expected"), cancelled, info)
+                                departure.optString("scheduled"), departure.optString("expected"), cancelled, info,
+                                tracked = tracked.any { CommuteRepository.sameVehicle(it, departure) })
                             val intent = Intent(context, JourneyActivity::class.java).apply {
                                 data = Uri.parse("glance://departure/$id/${group.optString("id")}/${j}")
                                 putExtra("widgetId", id)
@@ -189,14 +194,26 @@ class DepartureWidget : AppWidgetProvider() {
             return listOfNotNull(leaving, label).map { Instant.ofEpochMilli(it) }.filter { it.isAfter(now) }.minOrNull()
         }
 
-        /** One departure column: line badge, expected time, and an optional line under it. */
+        /**
+         * One departure column: line badge, expected time, and an optional line under it. A ride a
+         * commute widget is tracking has its badge ringed in green, widened so the ring clears the text.
+         */
         fun departureItem(context: Context, compact: Boolean, line: String, mode: String, scheduled: String, expected: String, cancelled: Boolean, info: String,
-                          layout: Int = if (compact) R.layout.widget_departure_compact else R.layout.widget_departure): RemoteViews {
+                          layout: Int = if (compact) R.layout.widget_departure_compact else R.layout.widget_departure, tracked: Boolean = false): RemoteViews {
             val item = RemoteViews(context.packageName, layout)
             val rail = mode == "rail"
             item.setTextViewText(R.id.line_text, line)
             item.setImageViewResource(R.id.mode_icon, if (rail) R.drawable.ic_train else R.drawable.ic_bus)
-            item.setInt(R.id.line_badge, "setBackgroundResource", if (rail) R.drawable.badge_rail else R.drawable.badge_bus)
+            val badge = when {
+                tracked -> if (rail) R.drawable.badge_rail_tracked else R.drawable.badge_bus_tracked
+                else -> if (rail) R.drawable.badge_rail else R.drawable.badge_bus
+            }
+            item.setInt(R.id.line_badge, "setBackgroundResource", badge)
+            if (tracked) {
+                val dp = context.resources.displayMetrics.density
+                fun px(value: Int) = (value * dp).toInt()
+                if (compact) item.setViewPadding(R.id.line_badge, px(7), 0, px(7), 0) else item.setViewPadding(R.id.line_badge, px(10), 0, px(12), 0)
+            }
             item.setTextViewText(R.id.departure_time, clock(expected))
             // Like Entur: a late departure shows its expected time in red.
             if (cancelled || minutesLate(scheduled, expected) > 0) item.textColor(context, R.id.departure_time, LATE)

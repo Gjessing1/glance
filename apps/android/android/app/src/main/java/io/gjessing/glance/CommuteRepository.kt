@@ -210,7 +210,13 @@ object CommuteRepository {
                 .put(direction("viaFrom", viaName, fromName, true, true).put("id", "via-from"))
                 // The local ride to the change, for days off when the whole commute is not the question.
                 .put(direction("fromVia", fromName, viaName, true, true).put("id", "from-via")))
-        if (track != null) {
+        if (track != null && track.getJSONObject("journey").optBoolean("board")) {
+            // A ride tracked from a departure board is not one the commute plans; the boards, refreshed first, hold its times.
+            val boards = Widgets.departures(context).toList().mapNotNull { BoardRepository.cached(context, it) }
+            fromBoards(track.getJSONObject("journey"), boards)?.let { fresh ->
+                retrack(context, widgetId, track.optString("direction"), track.getJSONObject("journey").optString("key"), fresh)
+            }
+        } else if (track != null) {
             val outbound = track.optString("direction") != INBOUND
             val own = merged(if (outbound) "outbound" else "inbound", true)
             val asked = trackedTrip(track, config, nowMs)
@@ -626,6 +632,102 @@ object CommuteRepository {
             .put("arrival", ride.optString("expectedEnd")).put("platform", ride.optString("fromQuay"))
             .put("realtime", ride.optBoolean("realtime")).put("cancelled", ride.optBoolean("cancelled"))
             .put("originIndex", 0).put("destinationIndex", stops.length() - 1).put("stops", stops)
+    }
+
+    /** Whether a commute ride is the vehicle a departure board shows: the same service, timetabled to leave at the same moment. */
+    internal fun sameRide(ride: JSONObject, departure: JSONObject): Boolean =
+        ride.optString("serviceJourneyId") == departure.optString("journeyId") && ride.optString("serviceJourneyId").isNotEmpty() &&
+            millis(ride.optString("aimedStart")).let { it != null && it == millis(departure.optString("scheduled")) }
+
+    /**
+     * Whether a commute ride is the vehicle a departure board shows, wherever either boards it: the
+     * same service on the same run. Entur's service ids repeat day to day, so the times must be near.
+     */
+    internal fun sameVehicle(ride: JSONObject, departure: JSONObject): Boolean {
+        val id = ride.optString("serviceJourneyId")
+        if (id.isEmpty() || id != departure.optString("journeyId")) return false
+        val start = millis(ride.optString("aimedStart")) ?: return false
+        val scheduled = millis(departure.optString("scheduled")) ?: return false
+        return kotlin.math.abs(start - scheduled) < 6 * 3_600_000L
+    }
+
+    /** Every ride a board group holds: those that have left first, then those to come. */
+    internal fun boardRides(group: JSONObject): List<JSONObject> = listOf("earlier", "departures").flatMap { key ->
+        val all = group.optJSONArray(key)
+        (0 until (all?.length() ?: 0)).mapNotNull { all!!.optJSONObject(it) }
+    }
+
+    /** The rides tracked on any commute widget, for the departure boards to mark. */
+    fun trackedRides(context: Context): List<JSONObject> = Widgets.withCommute(context).distinct()
+        .mapNotNull { tracked(context, it)?.optJSONObject("journey") }.flatMap { rides(it) }
+
+    /**
+     * The commute journey a departure board's ride belongs to, with its direction: the one arriving
+     * soonest when the same bus starts several. Null when the commute never takes that ride.
+     */
+    internal fun journeyWith(board: JSONObject, departure: JSONObject): Pair<String, JSONObject>? =
+        listOf(OUTBOUND, INBOUND).flatMap { direction ->
+            val all = board.optJSONObject(direction)?.optJSONArray("journeys")
+            (0 until (all?.length() ?: 0)).map { all!!.getJSONObject(it) }.filter { journey -> rides(journey).any { sameRide(it, departure) } }
+                .map { direction to it }
+        }.minByOrNull { millis(it.second.optString("expectedEnd")) ?: Long.MAX_VALUE }
+
+    /**
+     * A departure board's ride as a journey of its own, from where it is boarded to where the board's
+     * group gets off, so a ride the commute does not plan can still be tracked on the commute widgets.
+     */
+    internal fun boardJourney(departure: JSONObject): JSONObject {
+        val stops = departure.optJSONArray("stops") ?: JSONArray()
+        val first = departure.optInt("originIndex")
+        val last = departure.optInt("destinationIndex")
+        val origin = stops.optJSONObject(first) ?: JSONObject()
+        val destination = stops.optJSONObject(last) ?: JSONObject()
+        fun at(stop: JSONObject, key: String) = stop.optString(key).takeIf { millis(it) != null }.orEmpty()
+        val aimedEnd = at(destination, "scheduledArrival")
+        val expectedEnd = at(destination, "expectedArrival").ifEmpty { departure.optString("arrival") }.ifEmpty { aimedEnd }
+        val ride = JSONObject().put("mode", departure.optString("mode")).put("submode", "")
+            .put("line", departure.optString("line")).put("serviceJourneyId", departure.optString("journeyId"))
+            .put("towards", departure.optString("headsign"))
+            .put("from", origin.optString("name")).put("fromQuay", departure.optString("platform"))
+            .put("to", destination.optString("name")).put("toQuay", destination.optString("platform"))
+            .put("aimedStart", departure.optString("scheduled")).put("expectedStart", departure.optString("expected"))
+            .put("aimedEnd", aimedEnd).put("expectedEnd", expectedEnd)
+            .put("distance", 0).put("realtime", departure.optBoolean("realtime")).put("cancelled", departure.optBoolean("cancelled"))
+            .put("inaccurate", departure.optBoolean("predictionInaccurate")).put("situations", JSONArray())
+            .put("stops", JSONArray().apply { for (i in first + 1 until last) stops.optJSONObject(i)?.let { put(it) } })
+        return summed(JSONArray().put(ride)).put("board", true)
+    }
+
+    /**
+     * The direction a board ride is tracked in: home-bound when it leaves the commute's far end or gets
+     * off at home, outward when it leaves home or gets off at the far end, otherwise as the clock says.
+     */
+    internal fun boardDirection(config: JSONObject, departure: JSONObject, nowMs: Long, rules: TimeRules = TimeRules()): String {
+        val stops = departure.optJSONArray("stops") ?: JSONArray()
+        val origin = stops.optJSONObject(departure.optInt("originIndex"))?.optString("id")
+        val destination = stops.optJSONObject(departure.optInt("destinationIndex"))?.optString("id")
+        val home = config.optString("from")
+        val work = config.optString("to")
+        return when {
+            destination == home || origin == work -> INBOUND
+            destination == work || origin == home -> OUTBOUND
+            else -> clockMode(nowMs, rules)
+        }
+    }
+
+    /**
+     * A tracked board ride with the latest times the departure boards hold for it, null when none
+     * lists it any more (it has left its stop). Only the same stretch counts: another board may get
+     * off the same vehicle somewhere else.
+     */
+    internal fun fromBoards(journey: JSONObject, boards: List<JSONObject>): JSONObject? {
+        val ride = rides(journey).singleOrNull() ?: return null
+        val departure = boards.flatMap { board ->
+            val groups = board.optJSONArray("groups")
+            (0 until (groups?.length() ?: 0)).flatMap { i -> boardRides(groups!!.getJSONObject(i)) }
+        }.firstOrNull { sameRide(ride, it) && boardJourney(it).let { fresh -> rides(fresh).single().optString("to") == ride.optString("to") } }
+            ?: return null
+        return boardJourney(departure)
     }
 
     private fun string(value: JSONObject, key: String) = if (value.isNull(key)) "" else value.optString(key)

@@ -225,7 +225,12 @@ object CommuteSection : GlanceSection {
         val rides = CommuteRepository.rides(journey)
         if (size == SizeClass.LINE) return line(sc, next, journey, rides)
 
-        val title = if (next.direction == CommuteRepository.OUTBOUND) "Towards ${next.names.optString("to")}" else "Towards home"
+        // A ride tracked from a departure board can go elsewhere than the commute, so it is named by where it gets off.
+        val title = when {
+            journey.optBoolean("board") -> "Towards ${rides.last().optString("to")}"
+            next.direction == CommuteRepository.OUTBOUND -> "Towards ${next.names.optString("to")}"
+            else -> "Towards home"
+        }
         val right = next.stale.ifEmpty { if (next.tracked) "Tracking" else "Next connection" }
         val card = WidgetBlocks.section(context, R.drawable.ic_commute, title, right)
         if (next.stale.isNotEmpty()) card.textColor(context, R.id.section_right, R.color.glance_late)
@@ -283,7 +288,11 @@ object CommuteSection : GlanceSection {
         val start = first.optString("expectedStart")
         val late = first.optBoolean("cancelled") || CommuteWidget.minutes(first.optString("aimedStart"), start) > 0
         WidgetBlocks.timeWithCountdown(context, views, R.id.line_time, R.id.line_countdown, CommuteWidget.clock(start), countdown(start, sc.nowMs), late)
-        val to = if (next.direction == CommuteRepository.OUTBOUND) next.names.optString("to") else next.names.optString("from")
+        val to = when {
+            journey.optBoolean("board") -> rides.last().optString("to")
+            next.direction == CommuteRepository.OUTBOUND -> next.names.optString("to")
+            else -> next.names.optString("from")
+        }
         views.setTextViewText(R.id.line_dest, next.stale.ifEmpty { "→ ${shortStop(to)} ${CommuteWidget.clock(journey.optString("expectedEnd"))}" })
         if (next.stale.isNotEmpty()) views.textColor(context, R.id.line_dest, R.color.glance_late)
         else if (verdict(rides).second == Tone.CRITICAL) views.textColor(context, R.id.line_dest, R.color.glance_late)

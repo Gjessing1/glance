@@ -3,6 +3,7 @@ package io.gjessing.glance
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -197,6 +198,72 @@ class CommuteRepositoryTest {
         // The tapped bus keeps the journey it was tapped in, so "Whole commute" opens that one.
         assertEquals(late.getString("key"), departures.getJSONObject(0).getString("journeyKey"))
         assertEquals(next.getString("key"), departures.getJSONObject(1).getString("journeyKey"))
+    }
+
+    @Test fun boardRideTracksTheCommuteJourneyThatTakesIt() {
+        // The 280 starts two journeys; the one arriving first is the one to follow.
+        val fast = CommuteRepository.normalize(pattern(ride("280", "bus", "07:42", "07:53"), ride("RE11", "rail", "07:59", "08:17")))
+        val slow = CommuteRepository.normalize(pattern(ride("280", "bus", "07:42", "07:53"), ride("L1", "rail", "08:04", "08:35")))
+        val other = CommuteRepository.normalize(pattern(ride("71", "bus", "07:29", "07:45"), ride("R13", "rail", "07:49", "08:07")))
+        val board = JSONObject().put(CommuteRepository.OUTBOUND, JSONObject().put("journeys", JSONArray().put(slow).put(other).put(fast)))
+            .put(CommuteRepository.INBOUND, JSONObject().put("journeys", JSONArray()))
+        // Entur's departure boards write the same moment in UTC; it is still the same departure.
+        val found = CommuteRepository.journeyWith(board, departure("SJ:280:07:42", "2026-10-24T05:42:00Z", "07:42", "07:53"))!!
+        assertEquals(CommuteRepository.OUTBOUND, found.first)
+        assertEquals(fast.getString("key"), found.second.getString("key"))
+        assertNull(CommuteRepository.journeyWith(board, departure("SJ:280:07:52", at("07:52"), "07:52", "08:03")))
+    }
+
+    @Test fun boardRideTheCommuteDoesNotPlanIsTrackedOnItsOwn() {
+        val departure = departure("SJ:R12:08:10", at("08:10"), "08:10", "08:31", from = "NSR:StopPlace:59616", to = "NSR:StopPlace:337")
+        val journey = CommuteRepository.boardJourney(departure)
+        val rides = CommuteRepository.rides(journey)
+        assertEquals(1, rides.size)
+        assertEquals("Oslo S", rides.single().getString("to"))
+        assertEquals("SJ:R12:08:10@${at("08:10")}", journey.getString("key"))
+        assertEquals(at("08:33"), journey.getString("expectedEnd"))
+        assertEquals(1, rides.single().getJSONArray("stops").length())
+        val config = CommuteRepository.defaults()
+        // Neither end is home or work, so the clock decides; leaving home or arriving there decides it outright.
+        val morning = java.time.ZonedDateTime.parse("2026-10-24T08:00:00+02:00").toInstant().toEpochMilli()
+        assertEquals(CommuteRepository.OUTBOUND, CommuteRepository.boardDirection(config, departure, morning))
+        val home = departure("SJ:280:17:42", at("17:42"), "17:42", "17:53", from = "NSR:StopPlace:59616", to = "NSR:StopPlace:70146")
+        assertEquals(CommuteRepository.INBOUND, CommuteRepository.boardDirection(config, home, morning))
+    }
+
+    @Test fun boardRideKeepsTheTimesItsBoardsHold() {
+        val tracked = CommuteRepository.boardJourney(departure("SJ:R12:08:10", at("08:10"), "08:10", "08:31"))
+        val later = departure("SJ:R12:08:10", at("08:10"), "08:10", "08:31").put("expected", at("08:14"))
+        val boards = listOf(JSONObject().put("groups", JSONArray().put(JSONObject().put("departures", JSONArray().put(later)))))
+        assertEquals(at("08:14"), CommuteRepository.fromBoards(tracked, boards)!!.getString("expectedStart"))
+        assertNull(CommuteRepository.fromBoards(tracked, emptyList()))
+    }
+
+    @Test fun boardRideThatHasLeftStillUpdatesAndIsMarked() {
+        val tracked = CommuteRepository.boardJourney(departure("SJ:R12:08:10", at("08:10"), "08:10", "08:31"))
+        // Once it has left, the board keeps it among the earlier rides, which still carry its times.
+        val gone = departure("SJ:R12:08:10", at("08:10"), "08:10", "08:31").put("expected", at("08:12"))
+        val group = JSONObject().put("earlier", JSONArray().put(gone)).put("departures", JSONArray())
+        assertEquals(at("08:12"), CommuteRepository.fromBoards(tracked, listOf(JSONObject().put("groups", JSONArray().put(group))))!!.getString("expectedStart"))
+        assertEquals(listOf(gone), CommuteRepository.boardRides(group))
+        // The same train seen from a board that boards it a stop later is still the tracked one; another day's run is not.
+        val ride = CommuteRepository.rides(tracked).single()
+        assertTrue(CommuteRepository.sameVehicle(ride, departure("SJ:R12:08:10", at("08:21"), "08:21", "08:31")))
+        assertFalse(CommuteRepository.sameRide(ride, departure("SJ:R12:08:10", at("08:21"), "08:21", "08:31")))
+        assertFalse(CommuteRepository.sameVehicle(ride, departure("SJ:R12:08:10", "2026-10-25T06:10:00Z", "08:10", "08:31")))
+        assertFalse(CommuteRepository.sameVehicle(ride, departure("SJ:R12:08:40", at("08:10"), "08:10", "08:31")))
+    }
+
+    /** A departure board's departure from Asker, three stops with one between the ends. */
+    private fun departure(journeyId: String, scheduled: String, start: String, end: String,
+                          from: String = "NSR:StopPlace:59616", to: String = "NSR:StopPlace:337"): JSONObject {
+        fun call(id: String, name: String, arrival: String, departure: String) = JSONObject().put("id", id).put("name", name)
+            .put("scheduledArrival", arrival).put("expectedArrival", arrival).put("scheduledDeparture", departure).put("expectedDeparture", departure).put("platform", "2")
+        val stops = JSONArray().put(call(from, "Asker stasjon", "", at(start))).put(call("NSR:StopPlace:1", "Sandvika stasjon", at("08:20"), at("08:21")))
+            .put(call(to, "Oslo S", at(end), "").put("expectedArrival", at(end.replace(":31", ":33"))))
+        return JSONObject().put("journeyId", journeyId).put("line", journeyId.split(':')[1]).put("headsign", "Oslo S").put("mode", "rail")
+            .put("scheduled", scheduled).put("expected", scheduled).put("arrival", at(end)).put("platform", "2")
+            .put("realtime", true).put("cancelled", false).put("originIndex", 0).put("destinationIndex", 2).put("stops", stops)
     }
 
     private fun lines(journey: JSONObject) = CommuteRepository.rides(journey).map { it.getString("line") }

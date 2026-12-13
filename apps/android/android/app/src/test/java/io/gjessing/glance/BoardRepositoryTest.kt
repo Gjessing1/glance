@@ -18,6 +18,17 @@ class BoardRepositoryTest {
         assertEquals(2, DepartureWidget.upcoming(group, now - 3 * 60_000L).size)
     }
 
+    @Test fun ridesThatHaveLeftAreKeptApartFromTheCount() {
+        fun row(minute: Int) = JSONObject().put("sortTime", "2026-10-26T07:%02d:00Z".format(minute))
+        val rows = (0 until 12).map { row(50 - it * 4) }
+        val now = java.time.Instant.parse("2026-10-26T07:30:00Z").toEpochMilli()
+        val (earlier, coming) = BoardRepository.split(rows, 3, now)
+        fun minutes(all: JSONArray) = (0 until all.length()).map { all.getJSONObject(it).getString("sortTime").substring(14, 16).toInt() }
+        assertEquals(listOf(34, 38, 42), minutes(coming))
+        // The six last gone, oldest first; the 07:30 one is leaving now and counts as gone.
+        assertEquals(listOf(10, 14, 18, 22, 26, 30), minutes(earlier))
+    }
+
     @Test fun busMustReachDestinationAfterOrigin() {
         val group = defaults.getJSONObject(0)
         val valid = call("280", "bus", "local", listOf("3369", "3366", "3247"), "3369")

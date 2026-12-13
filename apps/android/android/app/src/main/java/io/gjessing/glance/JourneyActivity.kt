@@ -49,6 +49,8 @@ class JourneyActivity : Activity() {
     private var board: JSONObject? = null
     private var showPrevious = false
     private var showNext = false
+    /** Whether the chips include rides that have already left, to pick one after boarding it. */
+    private var showEarlier = false
     private var closing = false
     private lateinit var scrim: FrameLayout
     private lateinit var sheet: LinearLayout
@@ -120,6 +122,7 @@ class JourneyActivity : Activity() {
         departureTime = intent.getStringExtra("departureTime") ?: ""
         showPrevious = false
         showNext = false
+        showEarlier = false
         board = when {
             hop.isNotEmpty() -> CommuteRepository.cached(this, widgetId)?.let { CommuteRepository.hopBoard(it, hop, journeyId) }
             legDirection.isNotEmpty() -> CommuteRepository.cached(this, widgetId)?.let { CommuteRepository.legBoard(it, legDirection, journeyId, legJourney) }
@@ -156,7 +159,7 @@ class JourneyActivity : Activity() {
 
     private fun selected(source: JSONObject?): Pair<JSONObject?, JSONObject?> {
         val group = source?.optJSONArray("groups").objects().firstOrNull { it.optString("id") == groupId }
-        val departures = group?.optJSONArray("departures").objects()
+        val departures = group?.let { CommuteRepository.boardRides(it) }.orEmpty()
         val departure = departures.firstOrNull { it.optString("journeyId") == journeyId && it.optString("scheduled") == departureTime }
             ?: departures.firstOrNull { it.optString("journeyId") == journeyId }
         return group to departure
@@ -174,7 +177,7 @@ class JourneyActivity : Activity() {
         val accent = if (departure.optString("mode") == "rail") RAIL else BUS
         val updated = board?.optString("checkedAt")?.let { " · Updated ${DepartureWidget.clock(it)}" } ?: ""
         header("${departure.optString("line")} ${departure.optString("headsign")}".trim(), group.optString("name") + updated)
-        sheet.addView(chips(group.optJSONArray("departures").objects(), departure))
+        sheet.addView(chips(CommuteRepository.boardRides(group), departure))
         sheet.addView(summary(departure))
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, dp(16)) }
         timeline(list, departure, accent)
@@ -195,21 +198,48 @@ class JourneyActivity : Activity() {
         sheet.addView(label(subtitle, 14f, MUTED).apply { setPadding(dp(20), 0, dp(20), dp(12)) })
     }
 
-    private fun chips(departures: List<JSONObject>, current: JSONObject): View {
+    /**
+     * The group's rides as chips. Those that have left hide behind an "Earlier" chip, which opens
+     * them so a ride can still be chosen, and tracked, once aboard it.
+     */
+    private fun chips(rides: List<JSONObject>, current: JSONObject): View {
         val row = LinearLayout(this).apply { setPadding(dp(20), 0, dp(12), dp(12)) }
         var active: View? = null
+        val now = System.currentTimeMillis()
+        fun same(a: JSONObject, b: JSONObject) = a.optString("journeyId") == b.optString("journeyId") && a.optString("scheduled") == b.optString("scheduled")
+        fun left(item: JSONObject) = (CommuteRepository.millis(item.optString("expected")) ?: Long.MAX_VALUE) <= now
+        // A ride can sit in both lists when the cache is older than its leaving; it is shown once.
+        val all = rides.distinctBy { it.optString("journeyId") + "@" + it.optString("scheduled") }
+            .sortedBy { CommuteRepository.millis(it.optString("expected")) ?: Long.MAX_VALUE }
+        val hidden = all.count { left(it) && !same(it, current) }
+        if (hidden > 0) row.addView(label(if (showEarlier) "‹ Hide earlier" else "‹ Earlier", 16f, MUTED).apply {
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            background = rounded(SURFACE, dp(20))
+            contentDescription = if (showEarlier) "Hide departures that have left" else "Show $hidden departures that have left"
+            setOnClickListener {
+                showEarlier = !showEarlier
+                render()
+            }
+        }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(8) })
+        val departures = all.filter { showEarlier || !left(it) || same(it, current) }
         // Where lines mix (the 71 and the 280 to Asker), a bare time does not say which bus it is.
         val mixed = departures.map { it.optString("line") }.distinct().size > 1
         for (item in departures) {
-            val isCurrent = item.optString("journeyId") == current.optString("journeyId") && item.optString("scheduled") == current.optString("scheduled")
+            val isCurrent = same(item, current)
+            val gone = left(item)
             val late = item.optBoolean("cancelled") || DepartureWidget.minutesLate(item.optString("scheduled"), item.optString("expected")) > 0
             val time = DepartureWidget.clock(item.optString("expected"))
             val text = if (mixed) "${item.optString("line")}  $time" else time
-            val chip = label(if (isCurrent) "✓ $text" else text, 16f, if (late) LATE else NAVY, bold = isCurrent).apply {
+            val chip = label(if (isCurrent) "✓ $text" else text, 16f, if (late) LATE else if (gone && !isCurrent) MUTED else NAVY, bold = isCurrent).apply {
                 setPadding(dp(16), dp(8), dp(16), dp(8))
-                background = if (isCurrent) rounded(SELECTED, dp(20)) else rounded(Color.WHITE, dp(20), CHIP_BORDER)
+                // A ride that has left wears a dashed edge, so it reads as gone among those to come.
+                background = when {
+                    isCurrent -> rounded(SELECTED, dp(20))
+                    gone -> rounded(Color.WHITE, dp(20), CHIP_BORDER).apply { setStroke(dp(1), CHIP_BORDER, dp(4).toFloat(), dp(3).toFloat()) }
+                    else -> rounded(Color.WHITE, dp(20), CHIP_BORDER)
+                }
                 if (item.optBoolean("cancelled")) paintFlags = paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
-                contentDescription = "${item.optString("line")} at $time"
+                contentDescription = "${item.optString("line")} ${if (gone) "left" else "at"} $time"
                 setOnClickListener {
                     journeyId = item.optString("journeyId")
                     departureTime = item.optString("scheduled")
@@ -224,7 +254,8 @@ class JourneyActivity : Activity() {
         return HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             addView(row)
-            post { active?.let { scrollTo(maxOf(0, it.left - dp(20)), 0) } }
+            // Opened earlier rides sit at the start, where the row then begins.
+            post { if (showEarlier) scrollTo(0, 0) else active?.let { scrollTo(maxOf(0, it.left - dp(20)), 0) } }
         }
     }
 
@@ -241,7 +272,8 @@ class JourneyActivity : Activity() {
             background = rounded(SURFACE, dp(14))
             setPadding(dp(16), dp(12), dp(16), dp(12))
         }
-        box.addView(endpoint("Departs", leaves, origin?.optString("name").orEmpty(), Gravity.START), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        val gone = (CommuteRepository.millis(leaves) ?: Long.MAX_VALUE) <= System.currentTimeMillis()
+        box.addView(endpoint(if (gone) "Departed" else "Departs", leaves, origin?.optString("name").orEmpty(), Gravity.START), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         box.addView(label(if (minutes > 0) "$minutes min\n→" else "→", 13f, MUTED).apply {
             gravity = Gravity.CENTER
             setPadding(dp(8), 0, dp(8), 0)
@@ -341,7 +373,52 @@ class JourneyActivity : Activity() {
         // The app's commute screen has no map, so a hop offers only the journey there.
         if (hop.isEmpty()) row.addView(button("See in map", SELECTED, NAVY) { openApp("map") }, LinearLayout.LayoutParams(0, dp(52), 1f).apply { marginEnd = dp(10) })
         row.addView(button("Open in app", NAVY, Color.WHITE) { openApp("detail") }, LinearLayout.LayoutParams(0, dp(52), 1f))
-        return row
+        val track = if (hop.isEmpty()) boardTrackButton() else null
+        if (track == null) return row
+        // Three buttons do not fit one row, so tracking gets its own above the other two.
+        row.setPadding(dp(16), 0, dp(16), dp(12))
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(FrameLayout(this@JourneyActivity).apply {
+                setPadding(dp(16), dp(10), dp(16), dp(10))
+                addView(track, FrameLayout.LayoutParams(MATCH_PARENT, dp(52)))
+            })
+            addView(row)
+        }
+    }
+
+    /**
+     * Tracks a departure board's ride on the commute widgets, or stops tracking it. Each commute that
+     * plans the ride tracks its whole journey; when none does, the ride itself is tracked on them all.
+     * Null when no commute widget is placed to show it.
+     */
+    private fun boardTrackButton(): View? {
+        val departure = selected(board).second ?: return null
+        val commutes = Widgets.withCommute(this).distinct().ifEmpty { return null }
+        val tracking = commutes.filter { id ->
+            CommuteRepository.tracked(this, id)?.getJSONObject("journey")?.let { journey ->
+                CommuteRepository.rides(journey).any { CommuteRepository.sameVehicle(it, departure) }
+            } == true
+        }
+        val on = tracking.isNotEmpty()
+        return button(if (on) "Stop tracking" else "Track journey", if (on) Color.WHITE else ON_TIME, if (on) ON_TIME else Color.WHITE, if (on) ON_TIME else null) {
+            if (on) tracking.forEach { CommuteRepository.track(this, it, CommuteRepository.OUTBOUND, null) }
+            else {
+                val planned = commutes.mapNotNull { id -> CommuteRepository.cached(this, id)?.let { CommuteRepository.journeyWith(it, departure) }?.let { id to it } }
+                if (planned.isNotEmpty()) planned.forEach { (id, found) -> CommuteRepository.track(this, id, found.first, found.second) }
+                else {
+                    val journey = CommuteRepository.boardJourney(departure)
+                    val now = System.currentTimeMillis()
+                    commutes.forEach { id ->
+                        CommuteRepository.track(this, id, CommuteRepository.boardDirection(CommuteRepository.config(this, id), departure, now, GlanceTime.rules(this)), journey)
+                    }
+                }
+            }
+            commutes.forEach { Widgets.render(applicationContext, it) }
+            Widgets.renderDepartures(applicationContext)
+            BoundaryAlarm.arm(applicationContext)
+            render()
+        }
     }
 
     /**
@@ -357,6 +434,7 @@ class JourneyActivity : Activity() {
             val journey = if (tracking) null else CommuteRepository.findJourney(this, widgetId, legDirection, key) ?: return@button
             CommuteRepository.track(this, widgetId, legDirection, journey)
             Widgets.render(applicationContext, widgetId)
+            Widgets.renderDepartures(applicationContext)
             // Tracking keeps transport fresh outside the commute windows and ends on arrival; both ride on the alarm.
             BoundaryAlarm.arm(applicationContext)
             render()

@@ -12,7 +12,10 @@ import java.util.UUID
 object BoardRepository {
     private const val endpoint = "https://api.entur.io/journey-planner/v3/graphql"
     private const val prefsName = "glance_widgets"
-    private const val query = """query Board(${ '$' }id:String!,${ '$' }limit:Int!){stopPlace(id:${ '$' }id){id name estimatedCalls(numberOfDepartures:${ '$' }limit,timeRange:14400,arrivalDeparture:departures,includeCancelledTrips:true){aimedDepartureTime expectedDepartureTime realtime cancellation predictionInaccurate destinationDisplay{frontText} quay{id publicCode name stopPlace{id name}} serviceJourney{id transportMode transportSubmode line{publicCode} pointsOnLink{points} estimatedCalls{quay{id publicCode name latitude longitude stopPlace{id name}} aimedArrivalTime expectedArrivalTime aimedDepartureTime expectedDepartureTime cancellation forAlighting forBoarding stopPositionInPattern}}}}}"""
+    /** How far back a board looks, and how many of the rides gone in that time it keeps per group. */
+    private const val EARLIER_MS = 30 * 60_000L
+    private const val EARLIER_COUNT = 6
+    private const val query = """query Board(${ '$' }id:String!,${ '$' }limit:Int!,${ '$' }start:DateTime!){stopPlace(id:${ '$' }id){id name estimatedCalls(startTime:${ '$' }start,numberOfDepartures:${ '$' }limit,timeRange:16200,arrivalDeparture:departures,includeCancelledTrips:true){aimedDepartureTime expectedDepartureTime realtime cancellation predictionInaccurate destinationDisplay{frontText} quay{id publicCode name stopPlace{id name}} serviceJourney{id transportMode transportSubmode line{publicCode} pointsOnLink{points} estimatedCalls{quay{id publicCode name latitude longitude stopPlace{id name}} aimedArrivalTime expectedArrivalTime aimedDepartureTime expectedDepartureTime cancellation forAlighting forBoarding stopPositionInPattern}}}}}"""
 
     fun defaults(): JSONObject = JSONObject().put("id", UUID.randomUUID().toString()).put("type", "transport").put("version", 3)
         .put("name", "My departures").put("groups", JSONArray()
@@ -100,12 +103,13 @@ object BoardRepository {
     /** `origins` holds the stops already asked in this run, by stop place, so boards sharing a stop share its answer. */
     fun refresh(context: Context, widgetId: Int, origins: MutableMap<String, JSONArray> = mutableMapOf()): JSONObject {
         val config = config(context, widgetId)
+        val nowMs = System.currentTimeMillis()
         val groups = config.getJSONArray("groups")
         for (i in 0 until groups.length()) {
             val group = groups.getJSONObject(i)
             if (group.optBoolean("enabled", true)) {
                 for (origin in listOf(group.getString("origin")) + lineOrigins(group).values) {
-                    if (!origins.containsKey(origin)) origins[origin] = fetchCalls(origin)
+                    if (!origins.containsKey(origin)) origins[origin] = fetchCalls(origin, nowMs)
                 }
             }
         }
@@ -113,7 +117,6 @@ object BoardRepository {
         for (i in 0 until groups.length()) {
             val group = groups.getJSONObject(i)
             if (!group.optBoolean("enabled", true)) continue
-            val rows = JSONArray()
             val candidates = mutableListOf<JSONObject>()
             // eligible() keeps a call only from its line's boarding quay, so a journey seen at two origins is listed once.
             for (origin in (listOf(group.getString("origin")) + lineOrigins(group).values).distinct()) {
@@ -123,10 +126,9 @@ object BoardRepository {
                     if (row != null) candidates.add(row)
                 }
             }
-            candidates.sortBy { Instant.parse(it.getString("sortTime")).toEpochMilli() }
-            for (row in candidates.take(group.optInt("count", 3))) rows.put(row)
+            val (earlier, coming) = split(candidates, group.optInt("count", 3), nowMs)
             boards.put(JSONObject().put("id", group.getString("id")).put("name", group.getString("name"))
-                .put("mode", group.optString("mode")).put("departures", rows))
+                .put("mode", group.optString("mode")).put("departures", coming).put("earlier", earlier))
         }
         val board = JSONObject().put("widgetId", widgetId).put("checkedAt", Instant.now().toString())
             .put("stale", false).put("groups", boards)
@@ -134,7 +136,21 @@ object BoardRepository {
         return board
     }
 
-    private fun fetchCalls(origin: String): JSONArray {
+    /**
+     * A group's rides in time order, split into the last few that have already left and the `count`
+     * to come: those gone are kept apart, so the count still means departures to come.
+     */
+    internal fun split(candidates: List<JSONObject>, count: Int, nowMs: Long): Pair<JSONArray, JSONArray> {
+        val (left, coming) = candidates.sortedBy { Instant.parse(it.getString("sortTime")).toEpochMilli() }
+            .partition { Instant.parse(it.getString("sortTime")).toEpochMilli() <= nowMs }
+        return JSONArray(left.takeLast(EARLIER_COUNT)) to JSONArray(coming.take(count))
+    }
+
+    /**
+     * A stop's calls from [EARLIER_MS] ago: the ones already gone let a ride be picked after boarding it,
+     * and keep a ride tracked from the board updating while it is under way.
+     */
+    private fun fetchCalls(origin: String, nowMs: Long): JSONArray {
         val connection = URL(endpoint).openConnection() as HttpURLConnection
         connection.requestMethod = "POST"
         connection.setRequestProperty("Content-Type", "application/json")
@@ -143,7 +159,8 @@ object BoardRepository {
         connection.readTimeout = 25000
         connection.doOutput = true
         try {
-            val body = JSONObject().put("query", query).put("variables", JSONObject().put("id", origin).put("limit", 120))
+            val body = JSONObject().put("query", query).put("variables", JSONObject().put("id", origin).put("limit", 120)
+                .put("start", Instant.ofEpochMilli(nowMs - EARLIER_MS).toString()))
             connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val response = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
             if (response.has("errors")) throw IllegalStateException(response.getJSONArray("errors").getJSONObject(0).optString("message"))

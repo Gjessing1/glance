@@ -31,6 +31,12 @@ object Widgets {
     fun smartWith(context: Context, section: String) =
         smart(context).filter { section in SectionConfigs.sections(SectionConfigs.config(context, it, SectionConfigs.SMART)) }
 
+    /** Every widget holding a commute: Commute widgets and the Smart Glances showing its section. */
+    fun withCommute(context: Context) = commutes(context).toList() + smartWith(context, "commute")
+
+    /** The departure boards, after tracking changes: they ring the tracked rides. */
+    fun renderDepartures(context: Context) = departures(context).forEach { DepartureWidget.render(context, it) }
+
     fun renderAll(context: Context) {
         departures(context).forEach { DepartureWidget.render(context, it) }
         commutes(context).forEach { CommuteWidget.render(context, it) }
@@ -137,7 +143,7 @@ object RefreshCoordinator {
         return ok
     }
 
-    private fun commuteIds(context: Context) = Widgets.commutes(context).toList() + Widgets.smartWith(context, "commute")
+    private fun commuteIds(context: Context) = Widgets.withCommute(context)
 
     /**
      * Every transport widget at once, departure boards and commutes alike, so a refresh asked for by
@@ -253,7 +259,7 @@ object BoundaryAlarm {
 
     /** Inside a commute window or while a journey is tracked, transport older than fifteen minutes is refreshed. */
     fun transportDue(context: Context): Boolean {
-        val commutes = Widgets.commutes(context).toList() + Widgets.smartWith(context, "commute")
+        val commutes = Widgets.withCommute(context)
         if (commutes.isEmpty() && Widgets.departures(context).isEmpty()) return false
         val local = GlanceTime.at(System.currentTimeMillis())
         val live = GlanceTime.commuteWindow(local, GlanceTime.rules(context)) != null || commutes.any { CommuteRepository.trackEnd(context, it) != null }

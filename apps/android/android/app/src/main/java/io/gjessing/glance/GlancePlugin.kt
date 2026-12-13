@@ -265,6 +265,7 @@ class GlancePlugin : Plugin() {
         CommuteRepository.track(context, id, direction, call.getObject("journey"))
         if (id >= 0) {
             if (id in Widgets.smart(context)) SmartWidget.render(context, id) else CommuteWidget.render(context, id)
+            Widgets.renderDepartures(context)
             BoundaryAlarm.arm(context)
         }
         call.resolve(JSObject().put("board", CommuteRepository.cached(context, id)))

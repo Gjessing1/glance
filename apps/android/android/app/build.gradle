@@ -14,8 +14,8 @@ android {
         applicationId "io.gjessing.glance"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 51
-        versionName "0.5.43"
+        versionCode 53
+        versionName "0.5.45"
     }
     buildFeatures { buildConfig = true }
     signingConfigs {
